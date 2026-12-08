@@ -7,10 +7,15 @@ import secrets
 import time
 from typing import Dict, Optional, Tuple, Any
 
+import httpx
+
 SECRET_KEY = os.environ.get("MAILSHIELD_SECRET_KEY", "mailshield-ai-cybersecurity-secret-key-2026")
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "")
-GOOGLE_REDIRECT_URI = os.environ.get("GOOGLE_REDIRECT_URI", "http://localhost:8000/auth/google/callback")
+GOOGLE_REDIRECT_URI = os.environ.get(
+    "GOOGLE_REDIRECT_URI",
+    f"http://127.0.0.1:{os.environ.get('MAILSHIELD_BACKEND_PORT', '8001')}/auth/google/callback",
+)
 
 
 def hash_password(password: str) -> Tuple[str, str]:
@@ -96,20 +101,140 @@ def decode_jwt_token(token: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def is_google_oauth_configured() -> bool:
-    """Checks if Google OAuth credentials are configured via environment variables."""
+def get_google_client_id() -> str:
+    """Returns configured Google OAuth Client ID if valid, else empty string."""
     cid = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+    if not cid or cid.startswith("YOUR_"):
+        return ""
+    return cid
+
+
+def is_google_client_id_configured() -> bool:
+    """Checks if GOOGLE_CLIENT_ID is configured (sufficient for GIS Client-ID-only flow)."""
+    return bool(get_google_client_id())
+
+
+def is_google_oauth_configured() -> bool:
+    """Checks if both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are configured (server-side code flow)."""
+    cid = get_google_client_id()
     sec = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
-    return bool(cid and sec and not cid.startswith("YOUR_") and not sec.startswith("YOUR_"))
+    return bool(cid and sec and not sec.startswith("YOUR_"))
 
 
 def get_google_oauth_info() -> Dict[str, Any]:
-    configured = is_google_oauth_configured()
+    client_id = get_google_client_id()
+    has_client_id = bool(client_id)
+    has_secret = is_google_oauth_configured()
+    auth_mode = "auth_code" if has_secret else ("gis_token" if has_client_id else "unconfigured")
     return {
-        "configured": configured,
-        "client_id": os.environ.get("GOOGLE_CLIENT_ID", "").strip() if configured else None,
-        "message": "Google OAuth is ready." if configured else (
-            "Google OAuth is not configured on this server. "
-            "To enable Google Sign-In, please set the GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET environment variables in your backend environment."
-        )
+        "configured": has_client_id,
+        "auth_mode": auth_mode,
+        "client_id": client_id if has_client_id else None,
+        "message": (
+            "Google Sign-In is ready."
+            if has_client_id
+            else (
+                "Google Sign-In is not configured on this server. "
+                "To enable Google Sign-In, set the GOOGLE_CLIENT_ID environment variable in your backend environment."
+            )
+        ),
     }
+
+
+GOOGLE_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
+GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
+
+
+async def verify_google_signin_token(
+    *,
+    access_token: Optional[str] = None,
+    credential: Optional[str] = None,
+) -> Dict[str, str]:
+    """
+    Verifies a Google Identity Services Sign-In token (OAuth2 access token or ID token JWT)
+    against Google's tokeninfo endpoint without requiring a Client Secret.
+    Validates audience (`aud`/`azp` == GOOGLE_CLIENT_ID), expiry, and verified email.
+    """
+    client_id = get_google_client_id()
+    if not client_id:
+        raise RuntimeError("Google Sign-In is not configured on this server.")
+
+    tok = (access_token or "").strip()
+    cred = (credential or "").strip()
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        # Support OAuth2 access token from GIS initTokenClient (preferred)
+        if tok or (cred and cred.count(".") != 2):
+            raw_token = tok or cred
+            if len(raw_token) < 16 or len(raw_token) > 4096:
+                raise ValueError("Invalid Google access token.")
+
+            info_resp = await client.get(GOOGLE_TOKENINFO_URL, params={"access_token": raw_token})
+            if info_resp.status_code != 200:
+                raise ValueError("Google rejected the access token or it has expired.")
+            info = info_resp.json()
+
+            aud = (info.get("aud") or "").strip()
+            azp = (info.get("azp") or "").strip()
+            if client_id not in (aud, azp):
+                raise ValueError("Google token audience mismatch.")
+
+            try:
+                expires_in = int(info.get("expires_in", 0))
+            except (TypeError, ValueError):
+                expires_in = 0
+            if expires_in <= 0:
+                raise ValueError("Google access token has expired.")
+
+            prof_resp = await client.get(
+                GOOGLE_USERINFO_URL,
+                headers={"Authorization": f"Bearer {raw_token}"},
+            )
+            if prof_resp.status_code != 200:
+                raise ValueError("Unable to retrieve Google user profile.")
+            prof = prof_resp.json()
+
+            email = (prof.get("email") or info.get("email") or "").strip().lower()
+            email_verified = prof.get("email_verified", info.get("email_verified", False))
+            if str(email_verified).lower() not in ("true", "1") and email_verified is not True:
+                raise ValueError("Google account email is not verified.")
+            if not email or "@" not in email:
+                raise ValueError("Google profile did not include a valid email address.")
+
+            full_name = (prof.get("name") or email.split("@")[0]).strip()
+            return {"email": email, "full_name": full_name}
+
+        # Fallback: support GIS ID token JWT (credential)
+        if not cred or len(cred) > 8192:
+            raise ValueError("Missing Google Sign-In credential.")
+
+        info_resp = await client.get(GOOGLE_TOKENINFO_URL, params={"id_token": cred})
+        if info_resp.status_code != 200:
+            raise ValueError("Invalid or expired Google Sign-In credential.")
+        info = info_resp.json()
+
+        aud = (info.get("aud") or "").strip()
+        azp = (info.get("azp") or "").strip()
+        if client_id not in (aud, azp):
+            raise ValueError("Google credential audience mismatch.")
+
+        iss = (info.get("iss") or "").strip()
+        if iss and iss not in ("accounts.google.com", "https://accounts.google.com"):
+            raise ValueError("Invalid Google credential issuer.")
+
+        if info.get("exp"):
+            try:
+                if int(info["exp"]) <= int(time.time()):
+                    raise ValueError("Google credential has expired.")
+            except (TypeError, ValueError):
+                raise ValueError("Invalid Google credential expiration.")
+
+        if str(info.get("email_verified", "")).lower() not in ("true", "1"):
+            raise ValueError("Google account email is not verified.")
+
+        email = (info.get("email") or "").strip().lower()
+        if not email or "@" not in email:
+            raise ValueError("Google credential did not include a valid email.")
+
+        full_name = (info.get("name") or email.split("@")[0]).strip()
+        return {"email": email, "full_name": full_name}

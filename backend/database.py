@@ -49,7 +49,28 @@ def init_db():
         dmarc TEXT,
         suspicious_links INTEGER DEFAULT 0,
         raw_snippet TEXT,
+        security_json TEXT,
         created_at TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users (id)
+    )
+    """)
+
+    # Non-destructive migration for existing SQLite databases
+    cur.execute("PRAGMA table_info(scans)")
+    existing_cols = {row["name"] for row in cur.fetchall()}
+    if "security_json" not in existing_cols:
+        cur.execute("ALTER TABLE scans ADD COLUMN security_json TEXT")
+
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS gmail_tokens (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER UNIQUE NOT NULL,
+        gmail_email TEXT,
+        access_token_enc TEXT NOT NULL,
+        refresh_token_enc TEXT,
+        scope TEXT,
+        expires_at INTEGER,
+        updated_at TEXT NOT NULL,
         FOREIGN KEY (user_id) REFERENCES users (id)
     )
     """)
@@ -111,14 +132,29 @@ def save_scan(scan_data: Dict[str, Any], user_id: Optional[int] = None) -> Dict[
     cur = conn.cursor()
     now = scan_data.get("timestamp") or datetime.utcnow().isoformat()
     indicators_json = json.dumps(scan_data.get("indicators", []))
+    security_meta = {
+        "security_warnings": scan_data.get("security_warnings", []),
+        "attachments": scan_data.get("attachments", []),
+        "sanitized_html_preview": scan_data.get("sanitized_html_preview"),
+        "defanged_urls": scan_data.get("defanged_urls", []),
+        "blocked_remote_resources": scan_data.get("blocked_remote_resources", 0),
+        "clamav_scan": scan_data.get("clamav_scan"),
+        "file_validation": scan_data.get("file_validation"),
+        "extracted_email": scan_data.get("extracted_email"),
+        "risk_score": scan_data.get("risk_score"),
+        "domain_impersonation": scan_data.get("domain_impersonation"),
+        "qr_analysis": scan_data.get("qr_analysis"),
+        "report_breakdown": scan_data.get("report_breakdown"),
+    }
+    security_json = json.dumps(security_meta)
     
     try:
         cur.execute("""
         INSERT INTO scans (
             user_id, scan_id, subject_preview, verdict, risk_level,
             confidence, model_probability_spam, explanation, indicators_json,
-            spf, dkim, dmarc, suspicious_links, raw_snippet, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            spf, dkim, dmarc, suspicious_links, raw_snippet, security_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             user_id,
             scan_data["scan_id"],
@@ -134,12 +170,39 @@ def save_scan(scan_data: Dict[str, Any], user_id: Optional[int] = None) -> Dict[
             scan_data.get("dmarc", "UNKNOWN"),
             scan_data.get("suspicious_links", 0),
             scan_data.get("raw_snippet", ""),
+            security_json,
             now
         ))
         conn.commit()
         return scan_data
     finally:
         conn.close()
+
+
+def _hydrate_scan_row(row: sqlite3.Row) -> Dict[str, Any]:
+    d = dict(row)
+    try:
+        d["indicators"] = json.loads(d.get("indicators_json") or "[]")
+    except Exception:
+        d["indicators"] = []
+    try:
+        sec = json.loads(d.get("security_json") or "{}")
+        if isinstance(sec, dict):
+            d["security_warnings"] = sec.get("security_warnings", [])
+            d["attachments"] = sec.get("attachments", [])
+            d["sanitized_html_preview"] = sec.get("sanitized_html_preview")
+            d["defanged_urls"] = sec.get("defanged_urls", [])
+            d["blocked_remote_resources"] = sec.get("blocked_remote_resources", 0)
+            d["clamav_scan"] = sec.get("clamav_scan")
+            d["file_validation"] = sec.get("file_validation")
+            d["extracted_email"] = sec.get("extracted_email")
+            d["risk_score"] = sec.get("risk_score")
+            d["domain_impersonation"] = sec.get("domain_impersonation")
+            d["qr_analysis"] = sec.get("qr_analysis")
+            d["report_breakdown"] = sec.get("report_breakdown")
+    except Exception:
+        pass
+    return d
 
 
 def get_scans(user_id: Optional[int] = None, limit: int = 50) -> List[Dict[str, Any]]:
@@ -151,15 +214,7 @@ def get_scans(user_id: Optional[int] = None, limit: int = 50) -> List[Dict[str, 
         else:
             cur.execute("SELECT * FROM scans ORDER BY id DESC LIMIT ?", (limit,))
         rows = cur.fetchall()
-        results = []
-        for r in rows:
-            d = dict(r)
-            try:
-                d["indicators"] = json.loads(d.get("indicators_json") or "[]")
-            except Exception:
-                d["indicators"] = []
-            results.append(d)
-        return results
+        return [_hydrate_scan_row(r) for r in rows]
     finally:
         conn.close()
 
@@ -175,12 +230,7 @@ def get_scan_by_id(scan_id: str, user_id: Optional[int] = None) -> Optional[Dict
         row = cur.fetchone()
         if not row:
             return None
-        d = dict(row)
-        try:
-            d["indicators"] = json.loads(d.get("indicators_json") or "[]")
-        except Exception:
-            d["indicators"] = []
-        return d
+        return _hydrate_scan_row(row)
     finally:
         conn.close()
 
@@ -290,5 +340,54 @@ def get_stats(user_id: Optional[int] = None) -> Dict[str, Any]:
             "daily_volume": daily_stats,
             "has_data": True
         }
+    finally:
+        conn.close()
+
+
+def upsert_gmail_token(
+    user_id: int,
+    gmail_email: str,
+    access_token_enc: str,
+    refresh_token_enc: str,
+    scope: str,
+    expires_at: int,
+) -> None:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    now = datetime.utcnow().isoformat()
+    try:
+        cur.execute("""
+        INSERT INTO gmail_tokens (user_id, gmail_email, access_token_enc, refresh_token_enc, scope, expires_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            gmail_email=excluded.gmail_email,
+            access_token_enc=excluded.access_token_enc,
+            refresh_token_enc=CASE WHEN excluded.refresh_token_enc != '' THEN excluded.refresh_token_enc ELSE gmail_tokens.refresh_token_enc END,
+            scope=excluded.scope,
+            expires_at=excluded.expires_at,
+            updated_at=excluded.updated_at
+        """, (user_id, gmail_email, access_token_enc, refresh_token_enc, scope, expires_at, now))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_gmail_token(user_id: int) -> Optional[Dict[str, Any]]:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT * FROM gmail_tokens WHERE user_id = ?", (user_id,))
+        row = cur.fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def delete_gmail_token(user_id: int) -> None:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("DELETE FROM gmail_tokens WHERE user_id = ?", (user_id,))
+        conn.commit()
     finally:
         conn.close()
